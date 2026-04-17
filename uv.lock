@@ -3818,6 +3818,8 @@ build = [
 dev = [
     { name = "pre-commit" },
     { name = "pytest" },
+    { name = "torch" },
+    { name = "torchvision" },
     { name = "uv" },
 ]
 docs = [
@@ -3854,6 +3856,8 @@ build = [
 dev = [
     { name = "pre-commit", specifier = ">=4.2.0" },
     { name = "pytest", specifier = ">=8.3.3" },
+    { name = "torch" },
+    { name = "torchvision" },
     { name = "uv", specifier = ">=0.4.20" },
 ]
 docs = [
