@@ -6,7 +6,7 @@
 
 import copy
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -226,34 +226,34 @@ class CMC:
         self.downscale = max(1, int(self.cfg.downscale))
 
         # ORB init (only if needed)
-        self.detector = None
-        self.extractor = None
-        self.matcher = None
+        self.detector: Any | None = None
+        self.extractor: Any | None = None
+        self.matcher: Any | None = None
         if self.cfg.method == "orb":
-            self.detector = cv2.FastFeatureDetector_create(self.cfg.fast_threshold)  # type: ignore[attr-defined]
-            self.extractor = cv2.ORB_create()  # type: ignore[attr-defined]
+            self.detector = cv2.FastFeatureDetector_create(self.cfg.fast_threshold)
+            self.extractor = cv2.ORB_create()
             self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
         elif self.cfg.method == "sift":
-            self.detector = cv2.SIFT_create(  # type: ignore[attr-defined]
+            self.detector = cv2.SIFT_create(
                 nOctaveLayers=self.cfg.sift_n_octave_layers,
                 contrastThreshold=self.cfg.sift_contrast_threshold,
                 edgeThreshold=int(self.cfg.sift_edge_threshold),
             )
-            self.extractor = cv2.SIFT_create(  # type: ignore[attr-defined]
+            self.extractor = cv2.SIFT_create(
                 nOctaveLayers=self.cfg.sift_n_octave_layers,
                 contrastThreshold=self.cfg.sift_contrast_threshold,
                 edgeThreshold=int(self.cfg.sift_edge_threshold),
             )
             self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         elif self.cfg.method == "sparseOptFlow":
-            self.feature_params = dict(
-                maxCorners=self.cfg.sof_max_corners,
-                qualityLevel=self.cfg.sof_quality_level,
-                minDistance=self.cfg.sof_min_distance,
-                blockSize=self.cfg.sof_block_size,
-                useHarrisDetector=self.cfg.sof_use_harris,
-                k=self.cfg.sof_k,
-            )
+            self.feature_params = {
+                "maxCorners": self.cfg.sof_max_corners,
+                "qualityLevel": self.cfg.sof_quality_level,
+                "minDistance": self.cfg.sof_min_distance,
+                "blockSize": self.cfg.sof_block_size,
+                "useHarrisDetector": self.cfg.sof_use_harris,
+                "k": self.cfg.sof_k,
+            }
         elif self.cfg.method == "ecc":
             self.warp_mode = cv2.MOTION_EUCLIDEAN
             self.criteria = (
@@ -368,7 +368,7 @@ class CMC:
                 if x2b > x1b and y2b > y1b:
                     mask[y1b:y2b, x1b:x2b] = 0
 
-        # Detect + describe (ORB)
+        # Detect + describe (ORB / SIFT). Mypy cannot narrow instance attrs here.
         kps = self.detector.detect(gray, mask)  # type: ignore[union-attr]
         kps, desc = self.extractor.compute(gray, kps)  # type: ignore[union-attr]
 
@@ -381,7 +381,12 @@ class CMC:
             self._initialized = True
             return H_aff
 
-        if self._prev_desc is None or desc is None or len(desc) == 0:
+        if (
+            self._prev_desc is None
+            or desc is None
+            or len(desc) == 0
+            or self._prev_kps is None
+        ):
             self._prev_kps = copy.copy(kps)
             self._prev_desc = None if desc is None else copy.copy(desc)
             return H_aff
@@ -396,25 +401,25 @@ class CMC:
             [W, H], dtype=np.float32
         )
 
-        prev_pts = []
-        curr_pts = []
-        spatial = []
+        prev_pts: list[np.ndarray] = []
+        curr_pts: list[np.ndarray] = []
+        spatial_deltas: list[np.ndarray] = []
 
         for pair in knn:
             if len(pair) < 2:
                 continue
             m, n = pair
             if m.distance < 0.9 * n.distance:
-                p_prev = np.array(self._prev_kps[m.queryIdx].pt, dtype=np.float32)  # type: ignore[index]
+                p_prev = np.array(self._prev_kps[m.queryIdx].pt, dtype=np.float32)
                 p_curr = np.array(kps[m.trainIdx].pt, dtype=np.float32)
                 d = p_prev - p_curr
                 if (abs(d[0]) < max_spatial[0]) and (abs(d[1]) < max_spatial[1]):
-                    spatial.append(d)
+                    spatial_deltas.append(d)
                     prev_pts.append(p_prev)
                     curr_pts.append(p_curr)
 
         if len(prev_pts) >= 5:
-            spatial_arr = np.asarray(spatial, dtype=np.float32)
+            spatial_arr = np.asarray(spatial_deltas, dtype=np.float32)
             mean = spatial_arr.mean(axis=0)
             std = spatial_arr.std(axis=0) + 1e-6
             inl = np.logical_and(
@@ -471,7 +476,7 @@ class CMC:
             )
 
         # Find keypoints in current frame
-        keypoints = cv2.goodFeaturesToTrack(frame, mask=None, **self.feature_params)  # type: ignore[call-overload]
+        keypoints = cv2.goodFeaturesToTrack(frame, mask=None, **self.feature_params)
 
         # First frame: init and return identity
         if not self._initialized:
@@ -492,7 +497,7 @@ class CMC:
 
         # Optical flow correspondences
         # calcOpticalFlowPyrLK will throw or return nonsense if we give it None
-        matched, status, _err = cv2.calcOpticalFlowPyrLK(  # type: ignore[call-overload]
+        matched, status, _err = cv2.calcOpticalFlowPyrLK(
             self._prev_frame_gray, frame, self._prev_points, None
         )
 
@@ -502,8 +507,8 @@ class CMC:
             return H_aff
 
         # Keep only good correspondences
-        prev_pts = []
-        curr_pts = []
+        prev_pts: list[np.ndarray] = []
+        curr_pts: list[np.ndarray] = []
         # status is (N,1) or (N,)
         status_flat = status.reshape(-1)
 
@@ -512,15 +517,17 @@ class CMC:
                 prev_pts.append(self._prev_points[i])
                 curr_pts.append(matched[i])
 
-        prev_pts_arr = np.array(prev_pts)
-        curr_pts_arr = np.array(curr_pts)
+        prev_pts_np = np.array(prev_pts)
+        curr_pts_np = np.array(curr_pts)
 
         # Find rigid matrix
-        if (np.size(prev_pts_arr, 0) > 4) and (
-            np.size(prev_pts_arr, 0) == np.size(curr_pts_arr, 0)
+        if (np.size(prev_pts_np, 0) > 4) and (
+            np.size(prev_pts_np, 0) == np.size(curr_pts_np, 0)
         ):
-            H_est, _ = cv2.estimateAffinePartial2D(  # type: ignore[call-overload]
-                prev_pts_arr, curr_pts_arr, cv2.RANSAC
+            H_est, _ = cv2.estimateAffinePartial2D(
+                prev_pts_np,
+                curr_pts_np,
+                method=cv2.RANSAC,
             )
             if H_est is not None:
                 H_aff = H_est.astype(np.float32)
@@ -589,7 +596,7 @@ class CMC:
             return H_aff
 
         try:
-            _cc, H_est = cv2.findTransformECC(  # type: ignore[call-overload]
+            _cc, H_est = cv2.findTransformECC(
                 self._prev_frame_gray,
                 frame,
                 H_aff,

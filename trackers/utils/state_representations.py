@@ -28,10 +28,17 @@ class StateRepresentation(Enum):
             `x1`, `y1` (top-left corner), `x2`, `y2` (bottom-right corner),
             and velocities `vx1`, `vy1`, `vx2`, `vy2` for each coordinate.
             More direct representation, potentially better for non-rigid objects.
+        XCYCWH: Center-based representation with 8 state variables:
+            `x_center`, `y_center` (box center), `w` (width), `h` (height),
+            and velocities `vx`, `vy`, `vw`, `vh`.  Unlike XCYCSR both width
+            and height carry independent velocity terms.  Process and
+            measurement noise are **scale-aware** (recomputed each frame from
+            the current w/h).  Used in the BoT-SORT paper.
     """
 
     XCYCSR = "xcycsr"
     XYXY = "xyxy"
+    XCYCWH = "xcycwh"
 
 
 class BaseStateEstimator(ABC):
@@ -126,6 +133,26 @@ class BaseStateEstimator(ABC):
         """
         self.kf.set_state(state)
 
+    def set_kf_covariances(
+        self,
+        R: np.ndarray | None = None,
+        Q: np.ndarray | None = None,
+        P: np.ndarray | None = None,
+    ) -> None:
+        """Set Kalman filter parameters.
+
+        Args:
+            R: Measurement noise covariance matrix.
+            Q: Process noise covariance matrix.
+            P: Error covariance matrix.
+        """
+        if R is not None:
+            self.kf.R = R
+        if Q is not None:
+            self.kf.Q = Q
+        if P is not None:
+            self.kf.P = P
+
 
 class XCYCSRStateEstimator(BaseStateEstimator):
     """Center-based Kalman filter with 7 state dimensions and 4 measurements.
@@ -157,13 +184,6 @@ class XCYCSRStateEstimator(BaseStateEstimator):
         # Measurement function: observe (x, y, s, r) from state
         kf.H = np.eye(4, 7, dtype=np.float64)
 
-        # Noise tuning (from OC-SORT paper)
-        kf.R[2:, 2:] *= 10.0
-        kf.P[4:, 4:] *= 1000.0  # high uncertainty for velocities
-        kf.P *= 10.0
-        kf.Q[-1, -1] *= 0.01
-        kf.Q[4:, 4:] *= 0.01
-
         # Initialise state with first observation
         kf.x[:4] = xyxy_to_xcycsr(bbox).reshape((4, 1))
 
@@ -179,6 +199,72 @@ class XCYCSRStateEstimator(BaseStateEstimator):
         # If predicted scale would go negative, zero out scale velocity
         if (self.kf.x[6] + self.kf.x[2]) <= 0:
             self.kf.x[6] = 0.0
+
+
+class XCYCWHStateEstimator(BaseStateEstimator):
+    """Center-width-height Kalman filter with 8 state dims and 4 measurements.
+
+    State vector contains `x_center`, `y_center` (box center), `w` (width),
+    `h` (height), and velocities `vx`, `vy`, `vw`, `vh`.  Unlike
+    `XCYCSRStateEstimator`, both width and height have independent velocity
+    terms and can change freely.
+
+    This estimator only provides the coordinate-transform and filter-layout
+    logic (F, H, conversions).  Noise tuning (Q, R, P) and any dynamic
+    noise refresh are the responsibility of the tracklet that owns the
+    estimator — exactly like `XYXYStateEstimator` and `XCYCSRStateEstimator`.
+    """
+
+    # ------------------------------------------------------------------
+    # Coordinate conversions (public statics so tracklets can reuse them)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def xyxy_to_xywh(bbox: np.ndarray) -> np.ndarray:
+        """Convert ``[x1, y1, x2, y2]`` to ``[xc, yc, w, h]``."""
+        x1, y1, x2, y2 = bbox.astype(np.float64)
+        w = x2 - x1
+        h = y2 - y1
+        return np.array([x1 + w / 2.0, y1 + h / 2.0, w, h], dtype=np.float64)
+
+    @staticmethod
+    def xywh_to_xyxy(state: np.ndarray) -> np.ndarray:
+        """Convert ``[xc, yc, w, h]`` to ``[x1, y1, x2, y2]``."""
+        xc, yc, w, h = state.astype(np.float64)
+        return np.array(
+            [xc - w / 2.0, yc - h / 2.0, xc + w / 2.0, yc + h / 2.0],
+            dtype=np.float64,
+        )
+
+    # ------------------------------------------------------------------
+    # BaseStateEstimator interface
+    # ------------------------------------------------------------------
+
+    def _create_filter(self, bbox: np.ndarray) -> KalmanFilter:
+        kf = KalmanFilter(dim_x=8, dim_z=4)
+
+        # Constant-velocity state transition
+        kf.F = np.eye(8, dtype=np.float64)
+        for i in range(4):
+            kf.F[i, i + 4] = 1.0
+
+        # Measurement: observe [xc, yc, w, h]
+        kf.H = np.eye(4, 8, dtype=np.float64)
+
+        # Initialise position from first bbox
+        measurement = self.xyxy_to_xywh(bbox)
+        kf.x[:4] = measurement.reshape((4, 1))
+
+        return kf
+
+    def bbox_to_measurement(self, bbox: np.ndarray) -> np.ndarray:
+        return self.xyxy_to_xywh(bbox)
+
+    def state_to_bbox(self) -> np.ndarray:
+        return self.xywh_to_xyxy(self.kf.x[:4].reshape((4,)))
+
+    def clamp_velocity(self) -> None:
+        pass
 
 
 class XYXYStateEstimator(BaseStateEstimator):
@@ -211,12 +297,6 @@ class XYXYStateEstimator(BaseStateEstimator):
         # Measurement function: observe (x1, y1, x2, y2) from state
         kf.H = np.eye(4, 8, dtype=np.float64)
 
-        # Noise tuning (similar scaling to XCYCSR version)
-        kf.R *= 1.0  # measurement noise
-        kf.P[4:, 4:] *= 1000.0  # high uncertainty for velocities
-        kf.P *= 10.0
-        kf.Q[4:, 4:] *= 0.01
-
         # Initialise state with first observation (direct XYXY)
         kf.x[:4] = bbox.reshape((4, 1))
 
@@ -240,6 +320,7 @@ class XYXYStateEstimator(BaseStateEstimator):
 _REPR_MAP: dict[StateRepresentation, type[BaseStateEstimator]] = {
     StateRepresentation.XCYCSR: XCYCSRStateEstimator,
     StateRepresentation.XYXY: XYXYStateEstimator,
+    StateRepresentation.XCYCWH: XCYCWHStateEstimator,
 }
 
 
